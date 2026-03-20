@@ -1,0 +1,510 @@
+---
+title: "Electricity Demand in 2019" 
+subtitle: "A Prophet Forecasting Study"
+date: "MTH6139 Coursework 1 : Spring term 2025" 
+author: "Rojen Dag" 
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: spacelab 
+    highlight: tango
+---
+
+<style> 
+h1.title { font-size: 42px}
+h2.subtitle { font-size: 28px;}
+h1 { font-size: 28px;}
+h2 { font-size: 22px;}
+</style>
+
+```{r, echo=FALSE}
+htmltools::img(src = knitr::image_uri("images/QMlogo.png"),
+               alt = 'logo',
+               style = 'position:absolute; top:10px; right:10px; padding:10px; width:20%;')
+```
+
+```{r,message=FALSE, warning=FALSE}
+library(prophet)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(knitr)
+library(htmltools)
+```
+
+# Introduction
+This project studies electricity demand during 2019 using Meta's Prophet forecasting model in R.
+The aim is to understand the main features of the series, such as trend and seasonality, and then produce a short-term forecast.
+
+Electricity demand is a useful time series because it often shows strong seasonal patterns. Demand may vary by month, by week, and sometimes by special periods such as holidays. A forecasting model can help describe these patterns and predict future values.
+
+The year 2019 was chosen because it is a pre-COVID period and therefore avoids the unusual demand behaviour seen during the pandemic.
+
+The Prophet package (Meta, 2023) was installed using the standard R installation procedure and loaded using library(prophet).
+
+# Data
+
+The data was obtained from the National Energy System Operator (NESO, 2019), imported from a CSV file. Although the original dataset contains hourly observations, the data was aggregated to daily totals before modelling. This was done to simplify the analysis and focus on broader seasonal patterns, particularly weekly and yearly effects. Aggregating to the daily level also reduces short-term noise and computational complexity, making the Prophet model more stable and easier to interpret. As a result, intraday patterns (such as hourly demand fluctuations) are not captured in this study.
+
+```{r}
+raw_demand_data <- read.csv("data/demanddata_2019.csv")
+
+electricity_data <- raw_demand_data %>%
+  mutate(ds = as.Date(SETTLEMENT_DATE, format = "%d-%b-%Y")) %>%
+  group_by(ds) %>%
+  summarise(y = sum(ND), .groups = "drop") %>%
+  arrange(ds)
+```
+
+```{r, echo=FALSE}
+kable(head(electricity_data), caption = "First six observations of daily electricity demand")
+
+summary_table <- data.frame(
+  Statistic = c("Start date", "End date", "Minimum demand", "Maximum demand", "Mean demand"),
+  Value = c(
+    as.character(min(electricity_data$ds)),
+    as.character(max(electricity_data$ds)),
+    round(min(electricity_data$y), 0),
+    round(max(electricity_data$y), 0),
+    round(mean(electricity_data$y), 0)
+  )
+)
+
+kable(summary_table, caption = "Summary statistics for the daily electricity demand series")
+```
+The dataset contains daily electricity demand observations for the full 2019 calendar year with no missing values after cleaning.
+
+# Exploratory Analysis
+## Time Series Plot
+
+```{r,echo=FALSE}
+ggplot(electricity_data, aes(x = ds, y = y)) + geom_line() +labs(  title = "Electricity Demand in 2019", x = "Date",y ="Demand") + theme_minimal()
+```
+
+The time series shows a clear seasonal pattern in electricity demand across 2019. 
+Demand peaks in winter (≈1.8–1.9 million) due to heating needs and declines in summer (≈1.1–1.3 million). 
+This reflects strong annual seasonality driven by temperature. 
+There are also regular weekly fluctuations, likely due to lower weekend demand.
+The consistent yearly and weekly patterns make the data well suited for models like Prophet.
+There is no clear long-term trend; the series is mainly seasonality-driven.
+However, day-to-day variability may still create short-term forecasting challenges.
+Overall, the data is suitable for forecasting using seasonal decomposition methods.
+
+
+## Smoothed Trend
+
+```{r,echo=FALSE}
+ggplot(electricity_data, aes(x = ds, y = y)) +
+  geom_line(alpha = 0.5) +
+  geom_smooth(se = FALSE, colour = "blue") +
+  labs(
+    title = "Electricity Demand in 2019 with Smoothed Trend",
+    x = "Date",
+    y = "Demand"
+  ) +
+  theme_minimal()
+```
+
+The smoothed trend line provides a clearer view of the underlying long-term movement in electricity demand by filtering out short-term fluctuations. It reveals a pronounced U-shaped pattern over the year, with demand steadily declining from winter into the summer months before increasing again towards the end of the year. This confirms that the dominant structure in the series is driven by annual seasonality rather than a persistent long-term trend.
+
+The absence of a consistent upward or downward trajectory suggests that there is no strong global trend in the data. Instead, the apparent “trend” is largely seasonal in nature. This distinction is important for modelling, as it indicates that the variation in demand should be captured primarily through seasonal components rather than a strong trend component.
+
+Additionally, the gap between the smoothed line and the raw data highlights the presence of substantial short-term variability, which is likely due to weekly patterns. This further supports the inclusion of weekly seasonality in the Prophet model
+
+## Distribution of Demand
+
+```{r, echo=FALSE}
+ggplot(electricity_data, aes(x = y)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 30, fill = "grey", alpha = 0.7) +
+  geom_density(colour = "blue", linewidth = 1) +
+  labs(
+    x = "Demand",
+    y = "Density"
+  ) +
+  theme_minimal()
+```
+
+The distribution of daily electricity demand is approximately bell-shaped, indicating that most observations are concentrated around a central level rather than being widely dispersed. The majority of demand values lie between roughly 1.2 million and 1.6 million, suggesting a relatively stable average level of consumption throughout the year.
+
+There is a slight right skew in the distribution, with a longer tail extending towards higher demand values. This reflects occasional periods of unusually high electricity demand, likely occurring during colder winter days when heating usage increases. In contrast, extremely low demand values are less frequent, indicating that demand does not drop as sharply during low-consumption periods.
+
+The absence of extreme outliers suggests that the data is relatively well-behaved and suitable for modelling without the need for heavy preprocessing. However, the spread of the distribution indicates moderate variability, which is consistent with the seasonal patterns observed in the time series. Overall, the distribution supports the use of an additive modelling approach, as the variability appears relatively constant across the range of values.
+
+
+## Monthly Pattern
+
+```{r, echo=FALSE}
+monthly_summary <- electricity_data %>%
+  mutate(month = month(ds, label = TRUE, abbr = TRUE)) %>%
+  group_by(month) %>%
+  summarise(mean_demand = mean(y), .groups = "drop")
+
+kable(monthly_summary, digits = 2, caption = "Average electricity demand by month")
+ggplot(monthly_summary, aes(x = month, y = mean_demand, group = 1)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Average Monthly Electricity Demand",
+    x = "Month",
+    y = "Average Demand"
+  ) +
+  theme_minimal()
+```
+
+The monthly averages provide a clearer and more structured view of the seasonal pattern by removing daily fluctuations. Unlike the daily time series, which contains substantial short-term variability, this aggregated plot highlights a smooth and consistent annual cycle. Demand decreases steadily from January to August before rising again towards the end of the year, forming a pronounced U-shaped pattern.
+
+This plot makes the strength and stability of the seasonal pattern more evident, showing that changes in demand occur gradually across months rather than abruptly. The relatively uniform differences between months suggest that seasonal effects are consistent in magnitude, supporting the use of an additive seasonal model. By reducing noise, the monthly aggregation reinforces the conclusion that electricity demand is primarily driven by predictable seasonal factors.
+
+
+# Prophet Model
+
+Prophet is a decomposable time series model that represents a series as the sum of trend, seasonality, and random error. It is appropriate for this dataset because the exploratory analysis showed clear weekly and yearly seasonal patterns.
+
+The model was fitted to the training data, with the final 30 days reserved as a test set for forecast evaluation. Weekly and yearly seasonalities were included, while daily seasonality was excluded because the data had already been aggregated to daily totals.
+
+Prophet models the time series as:
+
+$$
+y(t) = g(t) + s(t) + \varepsilon_t
+$$
+
+where \( g(t) \) represents the trend component, \( s(t) \) captures seasonal patterns (such as weekly and yearly effects), and \( \varepsilon_t \) is the random error term.
+
+```{r}
+test_horizon <- 30
+
+training_data <- electricity_data %>%
+  slice(1:(n() - test_horizon))
+
+test_data <- electricity_data %>%
+  slice((n() - test_horizon + 1):n())
+  
+  prophet_model <- prophet(
+  training_data,
+  daily.seasonality = FALSE,
+  weekly.seasonality = TRUE,
+  yearly.seasonality = TRUE
+)
+
+future_dates <- make_future_dataframe(prophet_model, periods = test_horizon)
+forecast_values <- predict(prophet_model, future_dates)
+```
+
+
+## Forecast Plot
+
+```{r, echo=FALSE}
+
+ggplot() +
+  geom_point(data = electricity_data, aes(x = ds, y = y), alpha = 0.6, size = 1.5) +
+  geom_line(data = forecast_values, aes(x = ds, y = yhat), colour = "blue") +
+  geom_ribbon(
+    data = forecast_values,
+    aes(x = ds, ymin = yhat_lower, ymax = yhat_upper),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  labs(
+    title = "Electricity Demand with Prophet Forecast",
+    x = "Date",
+    y = "Demand"
+  ) +
+  theme_minimal()
+```
+
+The forecast plot suggests that demand is mainly driven by seasonal patterns rather than a strong long-term trend. Weekly seasonality is clear, with higher demand during the working week and lower demand at weekends, while yearly seasonality shows higher demand in winter and lower demand in summer. Since the model is trained on only one year of data, the estimated trend should be interpreted with caution, as some seasonal effects may be absorbed into the trend component.
+
+## Forecast Accuracy
+
+```{r,echo=FALSE}
+forecast_test <- forecast_values %>%
+  select(ds, yhat, yhat_lower, yhat_upper) %>%
+  tail(test_horizon)
+
+comparison_table <- test_data %>%
+  left_join(forecast_test, by = "ds") %>%
+  mutate(
+    error = y - yhat,
+    abs_error = abs(error),
+    squared_error = error^2
+  )
+
+accuracy_summary <- data.frame(
+  MAE = mean(comparison_table$abs_error, na.rm = TRUE),
+  RMSE = sqrt(mean(comparison_table$squared_error, na.rm = TRUE))
+)
+
+kable(head(comparison_table), digits = 2, caption = "Actual and forecast values for the test period")
+kable(
+  accuracy_summary,
+  digits = 2,
+  caption = "Forecast accuracy metrics for the test period"
+)
+```
+
+The forecast accuracy metrics indicate that the model performs reasonably well in capturing the overall pattern of electricity demand. The Mean Absolute Error (MAE) of approximately 228,690 suggests that, on average, daily forecasts deviate from the observed values by around 229 thousand units. The Root Mean Squared Error (RMSE) is slightly higher, reflecting the presence of some larger forecast errors. This indicates that while the model captures general trends and seasonal patterns, it occasionally struggles to predict sharper fluctuations in demand.
+
+Overall, these results suggest that the Prophet model is suitable for short-term forecasting of electricity demand, although some limitations remain in capturing more extreme variations
+
+
+## Forecasting the next 30 days
+
+```{r, echo=FALSE}
+full_prophet_model <- prophet(
+  electricity_data,
+  daily.seasonality = FALSE,
+  weekly.seasonality = TRUE,
+  yearly.seasonality = TRUE
+)
+
+future_30 <- make_future_dataframe(full_prophet_model, periods = 30)
+forecast_30 <- predict(full_prophet_model, future_30)
+
+next_30_days <- forecast_30 %>%
+  mutate(ds = as.Date(ds)) %>%
+  filter(ds > max(electricity_data$ds))
+
+ggplot() +
+  geom_line(data = electricity_data, aes(x = ds, y = y), colour = "black") +
+  geom_line(data = next_30_days, aes(x = ds, y = yhat), colour = "blue") +
+  geom_ribbon(
+    data = next_30_days,
+    aes(x = ds, ymin = yhat_lower, ymax = yhat_upper),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  labs(
+    title = "30-Day Forecast Beyond 2019",
+    x = "Date",
+    y = "Demand"
+  ) +
+  theme_minimal()
+```
+
+
+The make_future_dataframe() function extends the time series by 30 days beyond the observed data, and predict() generates forecasts with corresponding uncertainty intervals.
+
+The resulting forecast represents expected electricity demand beyond the end of 2019, based on the patterns learned from the historical data. As in earlier results, the forecast reflects strong weekly and yearly seasonality, with lower demand on weekends and higher demand during colder periods.
+
+## Forecasting January to June 2020
+
+A second Prophet model is fitted using the full 2019 dataset in order to generate forecasts for the first six months of 2020. This allows the model to utilise all available information when predicting future demand. The forecast extends beyond the observed data and provides insight into how seasonal patterns are expected to continue into the following year.
+
+
+```{r,echo=FALSE}
+full_prophet_model <- prophet(
+  electricity_data,
+  daily.seasonality = FALSE,
+  weekly.seasonality = TRUE,
+  yearly.seasonality = TRUE
+)
+
+future_dates_2020 <- make_future_dataframe(full_prophet_model, periods = 153)
+forecast_2020 <- predict(full_prophet_model, future_dates_2020)
+
+forecast_2020$ds <- as.Date(forecast_2020$ds)
+
+forecast_jan_june_2020 <- forecast_2020 %>%
+  filter(ds >= as.Date("2020-01-01") & ds <= as.Date("2020-06-01"))
+
+ggplot(forecast_jan_june_2020, aes(x = ds, y = yhat)) +
+  geom_line() +
+  geom_ribbon(aes(ymin = yhat_lower, ymax = yhat_upper), alpha = 0.2) +
+  labs(
+    title = "Electricity Demand Forecast (January to June 2020)",
+    x = "Date",
+    y = "Forecast Demand"
+  ) +
+  theme_minimal()
+
+```
+
+The forecast shows a gradual decline in electricity demand from January to June, reflecting the transition from high winter demand to lower summer demand. Strong weekly seasonality is evident, with regular fluctuations showing higher demand during weekdays and lower demand on weekends. The overall downward pattern is driven by annual seasonality, with demand decreasing as the year moves from winter into warmer months. The shaded regions represent uncertainty intervals, which widen slightly over time, indicating increasing uncertainty in longer-term forecasts. Since the model is trained on only one year of data, it may incorrectly interpret seasonal patterns as a trend, leading to an overall downward bias in the forecast.
+
+# Comparing 2019 Actual Demand with 2020 Forecast
+
+```{r, echo=FALSE}
+actual_jan_june_2019 <- electricity_data %>%
+  filter(ds >= as.Date("2019-01-01") & ds <= as.Date("2019-06-01")) %>%
+  mutate(plot_date = as.Date(paste0("2000-", format(ds, "%m-%d"))))
+
+forecast_jan_june_2020 <- forecast_jan_june_2020 %>%
+  mutate(plot_date = as.Date(paste0("2000-", format(ds, "%m-%d"))))
+
+ggplot() +
+  geom_line(
+    data = actual_jan_june_2019,
+    aes(x = plot_date, y = y, colour = "2019 Actual")
+  ) +
+  geom_line(
+    data = forecast_jan_june_2020,
+    aes(x = plot_date, y = yhat, colour = "2020 Forecast")
+  ) +
+  labs(
+    title = "Electricity Demand: 2019 Actual vs 2020 Forecast (January to June)",
+    x = "Month",
+    y = "Demand",
+    colour = ""
+  ) +
+  theme_minimal()
+```
+
+
+This comparison helps assess whether the forecast preserves the seasonal structure observed in the same months of 2019. The forecasted values for 2020 are generally lower than the corresponding 2019 observations. This occurs because the model interprets the decline in demand from winter to summer in 2019 as a downward trend, rather than purely seasonal variation.
+
+Since the model is trained on only one year of data, it cannot fully distinguish between trend and seasonality, leading to lower predicted values in 2020. Despite this, the model successfully captures the overall seasonal pattern, with higher demand in winter and a gradual decline towards the summer months. Weekly fluctuations remain visible throughout the forecast horizon.
+
+A limitation of the model is that it does not include external variables such as temperature, which may influence electricity demand.
+
+# Log Transformation
+
+A log transformation was applied to assess whether modelling relative (percentage) changes would improve forecast accuracy. This approach is often useful when variability increases with the level of the series.
+
+```{r, echo=FALSE}
+log_training_data <- training_data %>%
+  mutate(y = log(y))
+
+log_prophet_model <- prophet(
+  log_training_data,
+  daily.seasonality = FALSE,
+  weekly.seasonality = TRUE,
+  yearly.seasonality = TRUE
+)
+
+log_future_dates <- make_future_dataframe(log_prophet_model, periods = test_horizon)
+log_forecast_values <- predict(log_prophet_model, log_future_dates)
+
+log_forecast_test <- log_forecast_values %>%
+  select(ds, yhat) %>%
+  tail(test_horizon) %>%
+  mutate(yhat = exp(yhat))
+
+log_comparison_table <- test_data %>%
+  left_join(log_forecast_test, by = "ds") %>%
+  mutate(
+    error = y - yhat,
+    abs_error = abs(error),
+    squared_error = error^2
+  )
+comparison_models <- data.frame(
+  Model = c("Original scale Prophet", "Log scale Prophet"),
+  MAE = c(
+    mean(comparison_table$abs_error, na.rm = TRUE),
+    mean(log_comparison_table$abs_error, na.rm = TRUE)
+  ),
+  RMSE = c(
+    sqrt(mean(comparison_table$squared_error, na.rm = TRUE)),
+    sqrt(mean(log_comparison_table$squared_error, na.rm = TRUE))
+  )
+)
+
+log_accuracy_summary <- data.frame(
+  Model = c("Original scale Prophet", "Log scale Prophet"),
+  MAE = c(
+    mean(comparison_table$abs_error, na.rm = TRUE),
+    mean(log_comparison_table$abs_error, na.rm = TRUE)
+  ),
+  RMSE = c(
+    sqrt(mean(comparison_table$squared_error, na.rm = TRUE)),
+    sqrt(mean(log_comparison_table$squared_error, na.rm = TRUE))
+  )
+)
+
+kable(log_accuracy_summary, digits = 2, caption = "Comparison of forecast accuracy across models")
+
+ggplot() +
+  geom_line(data = test_data, aes(x = ds, y = y)) +
+  geom_line(data = log_forecast_test, aes(x = ds, y = yhat), linetype = "dashed") +
+  labs(
+    title = "Actual Demand vs Log-Model Forecast",
+    x = "Date",
+    y = "Demand"
+  ) +
+  theme_minimal()
+
+```
+
+
+However, the log-transformed model performed worse, with higher MAE and RMSE compared to the original-scale model. This indicates that the variance in electricity demand is relatively stable, and that modelling absolute changes is more appropriate.
+
+Overall, the results support the use of an additive model rather than a multiplicative one
+
+# Additive vs Multiplicative
+
+To compare model structures, both additive and multiplicative versions of Prophet were used. The additive model keeps seasonal effects constant, whereas the multiplicative model allows them to increase or decrease with the level of the series.
+
+```{r, echo=FALSE}
+additive_model <- prophet(
+  training_data,
+  daily.seasonality = FALSE,
+  weekly.seasonality = TRUE,
+  yearly.seasonality = TRUE,
+  seasonality.mode = "additive"
+)
+
+multiplicative_model <- prophet(
+  training_data,
+  daily.seasonality = FALSE,
+  weekly.seasonality = TRUE,
+  yearly.seasonality = TRUE,
+  seasonality.mode = "multiplicative"
+)
+
+additive_future <- make_future_dataframe(additive_model, periods = test_horizon)
+additive_forecast <- predict(additive_model, additive_future)
+
+multiplicative_future <- make_future_dataframe(multiplicative_model, periods = test_horizon)
+multiplicative_forecast <- predict(multiplicative_model, multiplicative_future)
+
+additive_forecast_test <- additive_forecast %>%
+  select(ds, yhat) %>%
+  tail(test_horizon)
+
+multiplicative_forecast_test <- multiplicative_forecast %>%
+  select(ds, yhat) %>%
+  tail(test_horizon)
+
+additive_comparison <- test_data %>%
+  left_join(additive_forecast_test, by = "ds") %>%
+  mutate(
+    error = y - yhat,
+    abs_error = abs(error),
+    squared_error = error^2
+  )
+
+multiplicative_comparison <- test_data %>%
+  left_join(multiplicative_forecast_test, by = "ds") %>%
+  mutate(
+    error = y - yhat,
+    abs_error = abs(error),
+    squared_error = error^2
+  )
+
+ggplot() +
+  geom_line(data = test_data, aes(x = ds, y = y, colour = "Actual")) +
+  geom_line(data = additive_forecast_test, aes(x = ds, y = yhat, colour = "Additive"), linetype = "dashed") +
+  geom_line(data = multiplicative_forecast_test, aes(x = ds, y = yhat, colour = "Multiplicative"), linetype = "dotted") +
+  labs(
+    title = "Actual Demand vs Additive and Multiplicative Prophet Forecasts",
+    x = "Date",
+    y = "Demand",
+    colour = ""
+  ) +
+  theme_minimal()
+```
+
+
+The results indicate that the additive model performs better, suggesting that seasonal fluctuations in electricity demand are relatively stable in absolute magnitude rather than proportional to the level of the series.
+
+# Conclusion
+
+This study used Prophet to model daily electricity demand in 2019 and to produce short-term forecasts. The data showed clear weekly and yearly seasonal patterns, making it suitable for Prophet’s framework. The model captured the main structure of the series and produced reasonable forecasts, although the results should be interpreted with caution because only one year of data was available and no external variables, such as temperature, were included. Overall, the additive model on the original scale gave the most appropriate results for this dataset.
+
+References:
+
+- National Energy System Operator (NESO) (2019) :
+<https://www.neso.energy/data-portal/historic-demand-data>
+- RStudio reference: <https://rmarkdown.rstudio.com/lesson-1.html>
+- Meta(2023). Prophet:
+<https://facebook.github.io/prophet/>
